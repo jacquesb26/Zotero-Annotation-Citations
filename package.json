@@ -1,14 +1,14 @@
 {
   "name": "zotero-annotation-to-pandoc",
-  "version": "1.0.3",
-  "description": "Zotero Annotation Citations: converts Zotero drag-and-drop annotation links into Pandoc citations linked to the annotation.",
+  "version": "1.1.0",
+  "description": "Zotero Annotation Citations: converts Zotero annotation links (PDF, ePub, snapshot) into Pandoc citations linked to the annotation.",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production"
   },
   "keywords": [],
-  "author": "[YOUR NAME HERE]",
+  "author": "jacquesb26",
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^20.0.0",

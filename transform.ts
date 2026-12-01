@@ -10,13 +10,21 @@ export interface SelectRef {
 	itemKey: string;
 }
 
-/** One Zotero PDF/annotation link found inside a citation cluster. */
-export interface PdfRef {
+/**
+ * One annotation link found inside a citation cluster. It points at the
+ * attachment that holds the annotation: a PDF, an ePub or a snapshot.
+ */
+export interface AttachmentRef {
 	raw: string;
 	libPath: string;
 	itemKey: string;
-	page: string;
-	annotation: string;
+	/**
+	 * Everything after the "?", kept exactly as Zotero wrote it, e.g.
+	 *   PDF:      page=12&annotation=WXYZ5678
+	 *   ePub:     cfi=epubcfi(/6/26!/4/62,/1:0,/1:6)&annotation=WXYZ5678
+	 *   snapshot: sel=p%3Afirst-child&annotation=WXYZ5678
+	 */
+	query: string;
 }
 
 export interface ResolveItem {
@@ -33,11 +41,17 @@ export interface CitekeyResolver {
 }
 
 /* ------------------------------------------------------------------ */
-/*  Regexes for the Zotero drag-and-drop annotation format            */
+/*  Regexes for the Zotero annotation format (drag-and-drop and paste) */
 /* ------------------------------------------------------------------ */
 
 const KEY = "[A-Z0-9]{6,12}";
 const LIB = "(?:library|groups\\/\\d+)";
+
+// The query of an annotation link: everything up to and including
+// "&annotation=KEY". Lazy, so it stops at the first annotation key. This
+// covers PDF (page=), ePub (cfi=) and snapshot (sel=) links alike, including
+// ePub CFIs whose parentheses come through escaped as \( and \).
+const ANNOTATION_QUERY = `\\S+?&annotation=${KEY}`;
 
 // A single "[Smith, 2020, p. 5](zotero://select/library/items/ABCD1234)"
 export const SELECT_LINK_RE = new RegExp(
@@ -45,18 +59,29 @@ export const SELECT_LINK_RE = new RegExp(
 	"g"
 );
 
-// A single "[pdf](zotero://open-pdf/library/items/ABCD1234?page=12&annotation=WXYZ5678)"
-export const PDF_LINK_RE = new RegExp(
-	`\\[pdf\\]\\(zotero://open-pdf/(${LIB})/items/(${KEY})\\?page=(\\d+)&annotation=(${KEY})\\)`,
+// A single annotation link: "[pdf](zotero://open-pdf/...)", "[epub](...)" or
+// "[snapshot](...)". Zotero uses the open-pdf scheme for all three.
+export const ATTACHMENT_LINK_RE = new RegExp(
+	`\\[([^\\]]+)\\]\\(zotero://open-pdf/(${LIB})/items/(${KEY})\\?(${ANNOTATION_QUERY})\\)`,
 	"g"
 );
 
-// The whole citation cluster Zotero produces when you drag one or more
-// annotations: one parenthesised group of select-links (possibly several,
-// separated by "; "), followed by zero or more "([pdf](...))" groups.
+// One item link, e.g. "[Smith, 2020, p. 5](zotero://select/library/items/ABCD1234)"
+const SELECT_ONE = `\\[[^\\]]+\\]\\(zotero://select/${LIB}/items/${KEY}\\)`;
+// One or more item links, separated by "; " when several annotations are dragged together.
+const SELECT_LIST = `${SELECT_ONE}(?:;\\s*${SELECT_ONE})*`;
+// One annotation link in its own parentheses, e.g. "([pdf](zotero://open-pdf/...))".
+const ATTACHMENT_ONE = `\\(\\[[^\\]]+\\]\\(zotero://open-pdf/${LIB}/items/${KEY}\\?${ANNOTATION_QUERY}\\)\\)`;
+
+// A citation cluster as Zotero writes it when you copy or drag annotations
+// (verified against output with no plugin enabled). The item link is wrapped
+// in parentheses, followed by one parenthesised annotation link. The same
+// layout is used for PDF, ePub and snapshot annotations:
+//   ([Smith, 2020, p. 5](select-link)) ([pdf](annotation-link))
+//   ([Scruton, 2009](select-link)) ([epub](annotation-link))
+// Plain item citations with no annotation link are matched too.
 export const CLUSTER_RE = new RegExp(
-	`\\(((?:\\[[^\\]]+\\]\\(zotero://select/${LIB}/items/${KEY}\\))(?:;\\s*\\[[^\\]]+\\]\\(zotero://select/${LIB}/items/${KEY}\\))*)\\)` +
-		`((?:\\s*\\(\\[pdf\\]\\(zotero://open-pdf/${LIB}/items/${KEY}\\?page=\\d+&annotation=${KEY}\\)\\))*)`,
+	`\\((${SELECT_LIST})\\)((?:\\s*${ATTACHMENT_ONE})*)`,
 	"g"
 );
 
@@ -81,20 +106,27 @@ export function parseSelectRefs(clusterText: string): SelectRef[] {
 	return refs;
 }
 
-export function parsePdfRefs(clusterText: string): PdfRef[] {
-	const refs: PdfRef[] = [];
+export function parseAttachmentRefs(clusterText: string): AttachmentRef[] {
+	const refs: AttachmentRef[] = [];
 	let m: RegExpExecArray | null;
-	PDF_LINK_RE.lastIndex = 0;
-	while ((m = PDF_LINK_RE.exec(clusterText)) !== null) {
+	ATTACHMENT_LINK_RE.lastIndex = 0;
+	while ((m = ATTACHMENT_LINK_RE.exec(clusterText)) !== null) {
 		refs.push({
 			raw: m[0],
-			libPath: m[1],
-			itemKey: m[2],
-			page: m[3],
-			annotation: m[4],
+			libPath: m[2],
+			itemKey: m[3],
+			query: m[4],
 		});
 	}
 	return refs;
+}
+
+/**
+ * True for a PDF annotation, whose locator is a page number. ePub (cfi=) and
+ * snapshot (sel=) annotations are not PDFs.
+ */
+export function isPdfAnnotation(ref: AttachmentRef): boolean {
+	return /^page=\d+&/.test(ref.query);
 }
 
 /** Split "Smith, 2020, p. 5" into the page/locator suffix ("p. 5"), dropping author+year. */
@@ -256,17 +288,26 @@ export class BibFileResolver implements CitekeyResolver {
 /* ------------------------------------------------------------------ */
 
 // Matches a pandoc citation this plugin produced, still carrying its
-// zotero:// link: "[@key, p. 5](zotero://open-pdf/.../items/KEY?page=..&annotation=..)"
-// or the item-only form "[@key](zotero://select/.../items/KEY)".
+// zotero:// link: "[@key, p. 5](zotero://open-pdf/.../items/KEY?...)" for a
+// PDF, ePub or snapshot annotation, or the item-only form
+// "[@key](zotero://select/.../items/KEY)".
 export const CITATION_LINK_RE = new RegExp(
 	`\\[(@[^\\]]+)\\]\\(zotero://(?:open-pdf|select)/${LIB}/items/${KEY}` +
-		`(?:\\?page=\\d+&annotation=${KEY})?\\)`,
+		`(?:\\?${ANNOTATION_QUERY})?\\)`,
 	"g"
 );
+
+/** One change to the original text: replace text[from, to) with `text`. */
+export interface TextEdit {
+	from: number;
+	to: number;
+	text: string;
+}
 
 export interface StripLinksResult {
 	output: string;
 	stripped: number;
+	edits: TextEdit[];
 }
 
 /**
@@ -275,12 +316,16 @@ export interface StripLinksResult {
  * is ready for export, when the annotation links are no longer needed.
  */
 export function stripAnnotationLinks(text: string): StripLinksResult {
-	let stripped = 0;
-	const output = text.replace(CITATION_LINK_RE, (_whole, citeText) => {
-		stripped++;
-		return `[${citeText}]`;
-	});
-	return { output, stripped };
+	const edits: TextEdit[] = [];
+	const output = text.replace(
+		CITATION_LINK_RE,
+		(whole: string, citeText: string, offset: number) => {
+			const replacement = `[${citeText}]`;
+			edits.push({ from: offset, to: offset + whole.length, text: replacement });
+			return replacement;
+		}
+	);
+	return { output, stripped: edits.length, edits };
 }
 
 /* ------------------------------------------------------------------ */
@@ -291,20 +336,37 @@ export interface ConvertResult {
 	output: string;
 	converted: number;
 	unresolved: number;
+	edits: TextEdit[];
 }
 
+/**
+ * Converts every Zotero citation cluster in `text` to Pandoc citations.
+ *
+ * linkTarget: "pdf" links each citation to its annotation (PDF, ePub or
+ *   snapshot) when one is present; "select" links to the Zotero item.
+ * plainPdfAnnotations: when true, PDF annotations become plain Pandoc
+ *   citations with no link at all, for users who navigate with Zotero Cite
+ *   Link. This overrides linkTarget for PDF annotations only. ePub and
+ *   snapshot annotations keep their links, since Cite Link can't open them.
+ *
+ * A cluster in which any item can't be resolved is left exactly as Zotero
+ * wrote it, annotation links included, so nothing is lost.
+ *
+ * `edits` lists each cluster that changed, as offsets into `text`, so the
+ * caller can apply just those spans to a note.
+ */
 export async function convertZoteroCitations(
 	text: string,
 	resolver: CitekeyResolver,
-	linkTarget: "pdf" | "select"
+	linkTarget: "pdf" | "select",
+	plainPdfAnnotations = false
 ): Promise<ConvertResult> {
 	// First pass: collect every item that needs a citekey lookup.
 	const toResolve: ResolveItem[] = [];
 	CLUSTER_RE.lastIndex = 0;
 	let m: RegExpExecArray | null;
 	while ((m = CLUSTER_RE.exec(text)) !== null) {
-		const selectRefs = parseSelectRefs(m[1]);
-		for (const ref of selectRefs) {
+		for (const ref of parseSelectRefs(m[1])) {
 			toResolve.push({
 				itemKey: ref.itemKey,
 				libPath: ref.libPath,
@@ -314,63 +376,130 @@ export async function convertZoteroCitations(
 	}
 
 	if (toResolve.length === 0) {
-		return { output: text, converted: 0, unresolved: 0 };
+		return { output: text, converted: 0, unresolved: 0, edits: [] };
 	}
 
 	await resolver.prepare(toResolve);
 
 	let converted = 0;
 	let unresolved = 0;
+	const edits: TextEdit[] = [];
 
 	const output = text.replace(
 		CLUSTER_RE,
-		(_whole: string, selectPart: string, pdfPart: string) => {
+		(whole: string, selectPart: string, attachmentPart: string, offset: number) => {
 			const selectRefs = parseSelectRefs(selectPart);
-			const pdfRefs = parsePdfRefs(pdfPart);
-		// NOTE: pdf refs can't be matched to select refs by item key - the
-		// open-pdf link's item key is the PDF *attachment*, a different item
-		// from the parent that the select link points at. Zotero always
-		// emits the select-links and the pdf-links in the same order within
-		// a cluster, so we pair them positionally instead.
+			const attachmentRefs = parseAttachmentRefs(attachmentPart);
 
-		const parts: string[] = [];
-		for (let i = 0; i < selectRefs.length; i++) {
-			const ref = selectRefs[i];
-			const citekey = resolver.resolve({
-				itemKey: ref.itemKey,
-				libPath: ref.libPath,
-				displayText: ref.text,
-			});
+			const citekeys = selectRefs.map((ref) =>
+				resolver.resolve({
+					itemKey: ref.itemKey,
+					libPath: ref.libPath,
+					displayText: ref.text,
+				})
+			);
 
-			if (!citekey) {
-				unresolved++;
-				// Leave this one exactly as Zotero produced it, but keep it
-				// individually paren-wrapped - CLUSTER_RE requires that
-				// wrapping to recognize it as a convertible cluster, so a
-				// future run (e.g. after the citekey is added to the bib
-				// file) can still pick it up.
-				parts.push(`(${ref.raw})`);
-				continue;
+			// Rebuilding the cluster from only the items we could resolve would
+			// drop its annotation links, so leave the whole cluster as it was.
+			const missing = citekeys.filter((key) => !key).length;
+			if (missing > 0) {
+				unresolved += missing;
+				return whole;
 			}
 
-			const suffix = extractSuffix(ref.text);
-			const citeText = suffix ? `@${citekey}, ${suffix}` : `@${citekey}`;
-			const pdf = pdfRefs[i];
+			// NOTE: an attachment's item key is the PDF/ePub/snapshot attachment,
+			// a different item from the parent that the select link points at.
+			// Zotero emits the item links and annotation links in the same order
+			// within a cluster, so they are paired positionally.
+			const parts: string[] = [];
+			for (let i = 0; i < selectRefs.length; i++) {
+				const ref = selectRefs[i];
+				const citekey = citekeys[i] as string;
 
-			let url: string;
-			if (pdf && linkTarget === "pdf") {
-				url = `zotero://open-pdf/${pdf.libPath}/items/${pdf.itemKey}?page=${pdf.page}&annotation=${pdf.annotation}`;
-			} else {
-				url = `zotero://select/${ref.libPath}/items/${ref.itemKey}`;
+				const suffix = extractSuffix(ref.text);
+				const citeText = suffix ? `@${citekey}, ${suffix}` : `@${citekey}`;
+				const attachment = attachmentRefs[i];
+
+				if (attachment && plainPdfAnnotations && isPdfAnnotation(attachment)) {
+					parts.push(`[${citeText}]`);
+				} else {
+					let url: string;
+					if (attachment && linkTarget === "pdf") {
+						url = `zotero://open-pdf/${attachment.libPath}/items/${attachment.itemKey}?${attachment.query}`;
+					} else {
+						url = `zotero://select/${ref.libPath}/items/${ref.itemKey}`;
+					}
+					parts.push(`[${citeText}](${url})`);
+				}
+				converted++;
 			}
 
-			parts.push(`[${citeText}](${url})`);
-			converted++;
-		}
-
-			return parts.join("; ");
+			const replacement = parts.join("; ");
+			edits.push({ from: offset, to: offset + whole.length, text: replacement });
+			return replacement;
 		}
 	);
 
-	return { output, converted, unresolved };
+	return { output, converted, unresolved, edits };
+}
+
+/* ------------------------------------------------------------------ */
+/*  Correcting notes partly converted by version 1.0.3                  */
+/* ------------------------------------------------------------------ */
+
+// Version 1.0.3 converted the item link of an ePub or snapshot drag but left
+// its annotation link behind, after the citation:
+//   [@scruton2009](zotero://select/library/items/FZNY3G7E) ([epub](zotero://open-pdf/library/items/H8H6QQW7?cfi=...&annotation=W5JTY6GS))
+// Groups: 1 citation text, 2-3 item library and key, 4-5 attachment library
+// and key, 6 attachment query.
+const PARTIAL_CONVERSION_RE = new RegExp(
+	`\\[(@[^\\]]+)\\]\\(zotero://select/(${LIB})/items/(${KEY})\\)\\s+` +
+		`\\(\\[[^\\]]+\\]\\(zotero://open-pdf/(${LIB})/items/(${KEY})\\?(${ANNOTATION_QUERY})\\)\\)`,
+	"g"
+);
+
+export interface CorrectResult {
+	output: string;
+	corrected: number;
+	edits: TextEdit[];
+}
+
+/**
+ * Corrects citations that version 1.0.3 only partly converted. Each one is
+ * rebuilt the way version 1.1.0 builds a fresh conversion of the same drag,
+ * following the current linkTarget and plainPdfAnnotations settings. Text that
+ * does not match the partly converted pattern is left alone.
+ */
+export function correctPartialConversions(
+	text: string,
+	linkTarget: "pdf" | "select",
+	plainPdfAnnotations = false
+): CorrectResult {
+	const edits: TextEdit[] = [];
+	const output = text.replace(
+		PARTIAL_CONVERSION_RE,
+		(
+			whole: string,
+			citeText: string,
+			selLib: string,
+			selKey: string,
+			attLib: string,
+			attKey: string,
+			query: string,
+			offset: number
+		) => {
+			const isPdf = /^page=\d+&/.test(query);
+			let replacement: string;
+			if (plainPdfAnnotations && isPdf) {
+				replacement = `[${citeText}]`;
+			} else if (linkTarget === "pdf") {
+				replacement = `[${citeText}](zotero://open-pdf/${attLib}/items/${attKey}?${query})`;
+			} else {
+				replacement = `[${citeText}](zotero://select/${selLib}/items/${selKey})`;
+			}
+			edits.push({ from: offset, to: offset + whole.length, text: replacement });
+			return replacement;
+		}
+	);
+	return { output, corrected: edits.length, edits };
 }

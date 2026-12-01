@@ -1,8 +1,8 @@
 # Zotero Annotation Citations
 
-An Obsidian plugin that converts an annotation pasted from Zotero to a Pandoc citation while maintaining the link to the annotation in Zotero. Zotero links can be bulk removed when the document is ready to be shared, leaving only the Pandoc citations.
+An Obsidian plugin that converts an annotation copied or dragged from Zotero into a Pandoc citation, while keeping a link to the annotation in Zotero. It works with PDF, ePub, and snapshot annotations. Zotero links can be bulk removed when the document is ready to be shared, leaving only the Pandoc citations.
 
-You get the deep link functionality of Zotero annotations so you can refer back to sources while researching/writing, but with Pandoc formatted citations for when the document is ready to publish. 
+You get the deep link functionality of Zotero annotations so you can refer back to sources while researching/writing, but with plain Pandoc formatted citations for when the document is ready to publish.
 
 **Before** (what Zotero's drag-and-drop gives you):
 
@@ -24,16 +24,23 @@ Rendered in Obsidian:
 
 > @smith2020, p. 5
 
-The result is the Pandoc citation with the BetterBibTex citation key, linked 
-straight to the highlighted annotation in Zotero. `@smith2020` is a real Pandoc
-citation, so Pandoc renders it normally in exported documents once the
-link has been removed (see [Usage](#usage) below).
+The result is the Pandoc citation with the BetterBibTex citation key, linked straight to the highlighted annotation in Zotero. `@smith2020` is a real Pandoc citation, so Pandoc renders it normally in exported documents once the link has been removed (see [Usage](#usage) below).
 
+## Supported annotations
+
+Annotations from PDFs, ePubs, and snapshots are all converted. ePub and snapshot annotations are linked the same way as PDF annotations, and they can be stripped with the same export command.
+
+Page numbers are only included in the Pandoc citations for PDF annotations, for example `[@smith2020, p. 5]`. Zotero doesn't include a page for ePub or snapshot annotations, so their citations have no locator, for example `[@scruton2009]`.
 
 ## Rationale
-Using Zotero Quick Copy + the Better BibTeX plugin (Settings > "Quick Copy") you can copy + paste Pandoc style citations for library **items**. Using the excellent [jpeacock29/zotero-cite-links](https://github.com/jpeacock29/zotero-cite-links) Obsidian plugin you can click these Pandoc citations and be linked to the item in Zotero. 
 
-However, this only works for library items, not **highlights and other annotations**. This plugin addresses that gap. It starts from what Zotero actually hands you on drag-and-drop (or pasted) annotation and converts it to Pandoc citation style, without losing the annotation-level link. 
+Using Zotero Quick Copy + the Better BibTeX plugin (Settings > "Quick Copy") you can copy + paste Pandoc style citations for library **items**. Using the excellent [Zotero Cite Link](https://github.com/jpeacock29/zotero-cite-links) plugin by jpeacock29, you can Ctrl/Cmd-click Pandoc citations with page numbers to open the corresponding page in Zotero.
+
+However, Zotero Cite Link does not convert the output you get when you copy + paste or drag-and-drop an **annotation** into a note. It can't turn that output into a Pandoc citation. It also works only with PDFs, not ePubs and snapshots, as it relies only on page numbers. 
+
+This plugin fills these gaps. It takes Zotero annotation output from PDFs/eBooks/snapshops, converts it to Pandoc citation style, and keeps the link to the annotation.
+
+If you already use Zotero Cite Link, you can turn on **Plain citations for PDF annotations** in the settings. PDF annotations then become plain Pandoc citations with no link of their own, so your notes have less clutter and Zotero Cite Link handles the link to the page. ePub and snapshot annotations keep their links, because Zotero Cite Link can't open them.
 
 ## How it works
 
@@ -53,10 +60,8 @@ Turning `ITEMKEY` into `@citekey` needs a citekey source. Two are supported:
 ## Usage
 
 By default, conversion happens automatically: drag an annotation from
-Zotero into Obsidian (or paste a copied annotation) and it's rewritten the
-moment it lands, with no extra step. Anything that isn't a Zotero citation
-— images, other links, plain text — is left completely untouched; the
-plugin only intercepts input that actually matches Zotero's citation
+Zotero into Obsidian (or paste a copied annotation) and it's rewritten automatically. Anything that isn't Zotero annotation output is left untouched. The
+plugin only intercepts input that actually matches Zotero's annotation output
 format.
 
 If you turn "Convert automatically" off in settings, or you have older
@@ -72,8 +77,16 @@ from the command palette:
   export)** — once a note is ready to export and you no longer need the
   click-through-to-annotation links, this strips the `zotero://` link back
   out of every citation, turning `[@smith2020, p. 5](zotero://...)` into a
-  plain `[@smith2020, p. 5]` — a normal Pandoc citation with nothing
+  plain `[@smith2020, p. 5]`, a normal Pandoc citation with nothing
   Zotero-specific left in it.
+- **Fix citations partly converted by version 1.0.3 (whole note)** —
+  designed to correct any partially converted ePub and snapshot output from
+  before version 1.1.0. Version 1.0.3 converted the item link of these drags
+  but left the annotation link behind, after the citation, as in
+  `[@scruton2009](zotero://select/...) ([epub](zotero://open-pdf/...))`.
+  This command rebuilds each such citation the way version 1.1.0 builds a
+  fresh drag, so it links to the annotation. It follows your current Link
+  target and plain-citation settings.
 
 Either way, a Notice reports how many citations were converted (or how many
 links were removed) and flags any that couldn't be resolved (left untouched
@@ -81,7 +94,7 @@ so you don't lose data).
 
 Both your personal library and group libraries are handled — `groups/<id>`
 paths are preserved in the resulting link. Multiple annotations dragged in
-together (`([A, 2020, p.1](...); [B, 2019, p.2](...)) ([pdf](...)) ([pdf](...))`)
+together (`([A, 2020, p.1](...); [B, 2019, p.2](...)) ([pdf](...)) ([epub](...))`)
 are all converted in one pass.
 
 ## Settings
@@ -90,8 +103,13 @@ are all converted in one pass.
 - **Better BibTeX port** — defaults to `23119`.
 - **.bib file path** — absolute path to your exported `.bib` file (e.g.
   `/Users/you/Zotero/library.bib`)
-- **Link target** — link to the PDF annotation (default) or just the Zotero
-  item.
+- **Link target** — link to the annotation (default; PDF, ePub, or snapshot)
+  or just the Zotero item.
+- **Plain citations for PDF annotations** — off by default. This is the most
+  likely setting to change if you use Zotero Cite Link. With it on, PDF
+  annotations become plain citations such as `[@smith2020, p. 5]` with no
+  link. This overrides Link target for PDF annotations. ePub and snapshot
+  annotations keep their Zotero links.
 
 ## Installing
 
@@ -108,13 +126,13 @@ npm run build
 `transform.ts` holds all the parsing/matching logic and has no dependency
 on Obsidian, so it can be tested standalone — see `test.mjs`
 (`node test.mjs`) for a set of regression checks covering multi-author
-citations, group libraries, multi-annotation drags, and both citekey
-sources.
+citations, group libraries, multi-annotation drags, PDF, ePub and snapshot
+annotations, the plain-citation option, and both citekey sources.
 
 ## Troubleshooting
 
 **Drag-and-dropped annotations do not include a citation, only copy + pasted annotations**
-- Restart Zotero 
+- Restart Zotero
 
 **"Could not reach Zotero / Better BibTeX" even though Zotero is running.**
 
@@ -134,6 +152,7 @@ sources.
   all the information present in Zotero's drag-and-drop text. If your
   library has two same-year items by authors with the same surname, use the
   Better BibTeX mode instead for an exact match.
+- In `.bib` file mode, a citation can only be matched if Zotero's text for its item includes an author and a year. Items without them, such as a title-only item, can't be matched, whatever kind of attachment they have. Those citations are left unchanged and flagged. Better BibTeX mode is not affected.
 
 ## Disclosures
 

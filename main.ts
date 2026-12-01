@@ -1,4 +1,5 @@
 import {
+	EditorChange,
 	App,
 	Editor,
 	EditorPosition,
@@ -11,6 +12,8 @@ import {
 } from "obsidian";
 import { promises as fs } from "fs";
 import {
+	correctPartialConversions,
+	TextEdit,
 	CitekeyResolver,
 	ResolveItem,
 	BibFileResolver,
@@ -41,6 +44,7 @@ interface ZoteroAnnotationSettings {
 	linkTarget: "pdf" | "select"; // which zotero link to use when both are available
 	warnOnUnresolved: boolean;
 	autoConvert: boolean; // convert automatically on paste/drop instead of via command
+	plainPdfAnnotations: boolean; // PDF annotations become plain citations with no link (Zotero Cite Link users)
 }
 
 const DEFAULT_SETTINGS: ZoteroAnnotationSettings = {
@@ -50,6 +54,7 @@ const DEFAULT_SETTINGS: ZoteroAnnotationSettings = {
 	linkTarget: "pdf",
 	warnOnUnresolved: true,
 	autoConvert: true,
+	plainPdfAnnotations: false,
 };
 
 /* ------------------------------------------------------------------ */
@@ -170,6 +175,12 @@ export default class ZoteroAnnotationCitationsPlugin extends Plugin {
 			editorCallback: (editor: Editor) => this.runStripLinks(editor),
 		});
 
+		this.addCommand({
+			id: "fix-partial-1-0-3",
+			name: "Fix citations partly converted by version 1.0.3 (whole note)",
+			editorCallback: (editor: Editor) => this.runFixPartial(editor),
+		});
+
 		this.addSettingTab(new ZoteroAnnotationSettingTab(this.app, this));
 
 		// Automatic conversion: intercept Zotero citations as they're pasted
@@ -238,7 +249,8 @@ export default class ZoteroAnnotationCitationsPlugin extends Plugin {
 			const { output, converted, unresolved } = await convertZoteroCitations(
 				text,
 				resolver,
-				this.settings.linkTarget
+				this.settings.linkTarget,
+				this.settings.plainPdfAnnotations
 			);
 
 			if (dropPos) {
@@ -302,23 +314,21 @@ export default class ZoteroAnnotationCitationsPlugin extends Plugin {
 
 	private async runOnSelection(editor: Editor) {
 		const selection = editor.getSelection();
-		const source = selection && selection.length > 0 ? selection : editor.getValue();
-		const usingSelection = selection && selection.length > 0;
+		const usingSelection = !!selection && selection.length > 0;
+		const source = usingSelection ? selection : editor.getValue();
+		// Where the converted text starts within the note (0 when converting the whole note).
+		const base = usingSelection ? editor.posToOffset(editor.getCursor("from")) : 0;
 
 		try {
 			const resolver = this.buildResolver();
-			const { output, converted, unresolved } = await convertZoteroCitations(
+			const { edits, converted, unresolved } = await convertZoteroCitations(
 				source,
 				resolver,
-				this.settings.linkTarget
+				this.settings.linkTarget,
+				this.settings.plainPdfAnnotations
 			);
 
-			if (usingSelection) {
-				editor.replaceSelection(output);
-			} else {
-				editor.setValue(output);
-			}
-
+			this.applyEdits(editor, edits, base);
 			this.reportResult(converted, unresolved, resolver);
 		} catch (e) {
 			new Notice("Zotero → Pandoc: " + (e as Error).message, 8000);
@@ -328,37 +338,71 @@ export default class ZoteroAnnotationCitationsPlugin extends Plugin {
 	private async runOnWholeFile(editor: Editor) {
 		try {
 			const resolver = this.buildResolver();
-			const original = editor.getValue();
-			const { output, converted, unresolved } = await convertZoteroCitations(
-				original,
+			const { edits, converted, unresolved } = await convertZoteroCitations(
+				editor.getValue(),
 				resolver,
-				this.settings.linkTarget
+				this.settings.linkTarget,
+				this.settings.plainPdfAnnotations
 			);
 
-			if (output !== original) {
-				const cursor = editor.getCursor();
-				editor.setValue(output);
-				editor.setCursor(cursor);
-			}
-
+			this.applyEdits(editor, edits);
 			this.reportResult(converted, unresolved, resolver);
 		} catch (e) {
 			new Notice("Zotero → Pandoc: " + (e as Error).message, 8000);
 		}
 	}
 
+	/**
+	 * Apply the changes to the note as edits, rather than replacing the whole
+	 * note with setValue(). Replacing the whole note raised "Selection points
+	 * outside of document" when the converted text was shorter than the
+	 * original. The editor maps the cursor through each change, so the cursor
+	 * needs no restoring. Changes are listed last-first so that each position
+	 * is still valid whichever way the editor reads the list.
+	 */
+	private applyEdits(editor: Editor, edits: TextEdit[], base = 0) {
+		if (edits.length === 0) return;
+		const changes: EditorChange[] = [];
+		for (let i = edits.length - 1; i >= 0; i--) {
+			const edit = edits[i];
+			changes.push({
+				from: editor.offsetToPos(base + edit.from),
+				to: editor.offsetToPos(base + edit.to),
+				text: edit.text,
+			});
+		}
+		editor.transaction({ changes });
+	}
+
+	private runFixPartial(editor: Editor) {
+		const { edits, corrected } = correctPartialConversions(
+			editor.getValue(),
+			this.settings.linkTarget,
+			this.settings.plainPdfAnnotations
+		);
+
+		if (corrected === 0) {
+			new Notice("No citations partly converted by version 1.0.3 were found.");
+			return;
+		}
+
+		this.applyEdits(editor, edits);
+
+		new Notice(
+			`Corrected ${corrected} partly converted citation${corrected === 1 ? "" : "s"}.`,
+			6000
+		);
+	}
+
 	private runStripLinks(editor: Editor) {
-		const original = editor.getValue();
-		const { output, stripped } = stripAnnotationLinks(original);
+		const { edits, stripped } = stripAnnotationLinks(editor.getValue());
 
 		if (stripped === 0) {
 			new Notice("No annotation links found to remove.");
 			return;
 		}
 
-		const cursor = editor.getCursor();
-		editor.setValue(output);
-		editor.setCursor(cursor);
+		this.applyEdits(editor, edits);
 
 		new Notice(
 			`Removed the annotation link from ${stripped} citation${stripped === 1 ? "" : "s"}.`,
@@ -471,15 +515,24 @@ class ZoteroAnnotationSettingTab extends PluginSettingTab {
 					},
 					{
 						name: "Link target",
-						desc: '"PDF annotation" links straight to the highlighted annotation when one is present (falls back to the item otherwise). "Item only" always links to the Zotero item.',
+						desc: 'Links straight to the highlighted annotation (PDF, ePub or snapshot) when one is present, and falls back to the item otherwise. "Item only" always links to the Zotero item.',
 						control: {
 							type: "dropdown",
 							key: "linkTarget",
 							defaultValue: DEFAULT_SETTINGS.linkTarget,
 							options: {
-								pdf: "PDF annotation (recommended)",
+								pdf: "Annotation (recommended)",
 								select: "Item only",
 							},
+						},
+					},
+					{
+						name: "Plain citations for PDF annotations",
+						desc: "Most likely use case: you have already installed Zotero Cite Link (by jpeacock29), which lets you Ctrl/Cmd-click a Pandoc citation to open it in Zotero. With this on, PDF annotations become plain Pandoc citations with no link of their own, which reduces clutter in your notes. This overrides link target for PDF annotations. Cite Link only works with PDFs, so ePub and snapshot annotations keep their Zotero link.",
+						control: {
+							type: "toggle",
+							key: "plainPdfAnnotations",
+							defaultValue: DEFAULT_SETTINGS.plainPdfAnnotations,
 						},
 					},
 				],
@@ -497,7 +550,7 @@ class ZoteroAnnotationSettingTab extends PluginSettingTab {
 					{
 						name: "Export a note",
 						desc:
-							"When a note is ready to export, run “Remove annotation links from Pandoc citations” to strip the zotero:// link back out, turning [@author2020, p. 5](zotero://...) into a plain [@author2020, p. 5] citation.",
+							"When a note is ready to export, use the command palette to strip the Zotero link back out of each citation, turning [@author2020, p. 5](zotero://...) into a plain [@author2020, p. 5] citation.",
 					},
 				],
 			},
@@ -575,17 +628,29 @@ class ZoteroAnnotationSettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName("Link target")
 			.setDesc(
-				'"PDF annotation" links straight to the highlighted annotation when one is present (falls back to the item otherwise). "Item only" always links to the Zotero item.'
+				'Links straight to the highlighted annotation (PDF, ePub or snapshot) when one is present, and falls back to the item otherwise. "Item only" always links to the Zotero item.'
 			)
 			.addDropdown((drop) =>
 				drop
-					.addOption("pdf", "PDF annotation (recommended)")
+					.addOption("pdf", "Annotation (recommended)")
 					.addOption("select", "Item only")
 					.setValue(this.plugin.settings.linkTarget)
 					.onChange(async (value: "pdf" | "select") => {
 						this.plugin.settings.linkTarget = value;
 						await this.plugin.saveSettings();
 					})
+			);
+
+		new Setting(containerEl)
+			.setName("Plain citations for PDF annotations")
+			.setDesc(
+				"Most likely use case: you have already installed Zotero Cite Link (by jpeacock29), which lets you Ctrl/Cmd-click a Pandoc citation to open it in Zotero. With this on, PDF annotations become plain Pandoc citations with no link of their own, which reduces clutter in your notes. This overrides link target for PDF annotations. Cite Link only works with PDFs, so ePub and snapshot annotations keep their Zotero link."
+			)
+			.addToggle((toggle) =>
+				toggle.setValue(this.plugin.settings.plainPdfAnnotations).onChange(async (value) => {
+					this.plugin.settings.plainPdfAnnotations = value;
+					await this.plugin.saveSettings();
+				})
 			);
 
 		new Setting(containerEl).setName("Usage").setHeading();
@@ -597,7 +662,7 @@ class ZoteroAnnotationSettingTab extends PluginSettingTab {
 
 		const p2 = containerEl.createEl("p");
 		p2.setText(
-			"When a note is ready to export, run “Remove annotation links from Pandoc citations” to strip the zotero:// link back out, turning [@author2020, p. 5](zotero://...) into a plain [@author2020, p. 5] citation."
+			"When a note is ready to export, use the command palette to strip the Zotero link back out of each citation, turning [@author2020, p. 5](zotero://...) into a plain [@author2020, p. 5] citation."
 		);
 	}
 }
